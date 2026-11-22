@@ -18,6 +18,9 @@ from datetime import datetime, timedelta
 
 import stomp
 
+import feed_status
+from feed_status import FeedHealth
+
 HOST  = "publicdatafeeds.networkrail.co.uk"
 PORT  = 61618
 TOPIC = "/topic/TRAIN_MVT_ALL_TOC"
@@ -98,17 +101,29 @@ def _decompress(body):
     return body
 
 
+health = FeedHealth("TRUST", stale_after=600)
+
+
 class _Listener(stomp.ConnectionListener):
     def __init__(self, conn):
         self.conn = conn
 
+    def on_connected(self, frame):
+        hb = next((l for l in self.conn.transport.listeners.values()
+                   if hasattr(l, "send_sleep")), None)
+        print(f"[trust_client] connected: server heart-beat={frame.headers.get('heart-beat')} "
+              f"send_every={getattr(hb, 'send_sleep', None)}s")
+
     def on_disconnected(self):
+        health.disconnected()
         print("[trust_client] disconnected; keepalive thread will reconnect")
 
     def on_error(self, frame):
-        print(f"[trust_client] STOMP error: {frame.body}")
+        health.error(frame.headers, frame.body)
+        print(f"[trust_client] STOMP error: headers={frame.headers} body={frame.body!r}")
 
     def on_message(self, frame):
+        health.message()
         self.conn.ack(frame.headers["message-id"], frame.headers["subscription"])
         try:
             messages = json.loads(_decompress(frame.body))
@@ -183,35 +198,37 @@ def _connect(conn):
         ack="client-individual",
         headers={"activemq.subscriptionName": f"{username}-trust-mvt"},
     )
+    health.connected()
 
 
 def start():
     """Start the TRUST client in a daemon thread. Returns the connection."""
     _load_cache()
 
-    conn = stomp.Connection(
-        [(HOST, PORT)],
-        heartbeats=(15000, 15000),
-        heart_beat_receive_scale=2.5,
-    )
-    conn.set_listener("", _Listener(conn))
-    _connect(conn)
+    def _new_connection():
+        c = stomp.Connection(
+            [(HOST, PORT)],
+            heartbeats=(15000, 15000),
+            heart_beat_receive_scale=2.5,
+        )
+        c.set_listener("", _Listener(c))
+        return c
 
-    def _keepalive():
-        while True:
-            time.sleep(5)
-            if not conn.is_connected():
-                try:
-                    _connect(conn)
-                    print("[trust_client] reconnected")
-                except Exception as e:
-                    print(f"[trust_client] reconnect failed: {e}")
+    conn = _new_connection()
+    try:
+        _connect(conn)
+    except Exception as e:
+        # Network may not be up yet at boot; the keepalive thread keeps retrying.
+        health.connect_failed(e)
+        feed_status.teardown(conn)
+        print(f"[trust_client] initial connect failed: {e}")
 
     def _cache_loop():
         while True:
             time.sleep(CACHE_SAVE_INTERVAL)
             _save_cache()
 
-    threading.Thread(target=_keepalive,  daemon=True, name="trust-keepalive").start()
+    threading.Thread(target=feed_status.keep_connected, daemon=True, name="trust-keepalive",
+                     args=("trust", health, _new_connection, _connect, conn)).start()
     threading.Thread(target=_cache_loop, daemon=True, name="trust-cache").start()
     return conn

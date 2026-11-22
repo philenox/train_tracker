@@ -35,6 +35,11 @@ from datetime import datetime
 from dotenv import load_dotenv
 from rgbmatrix import RGBMatrix, RGBMatrixOptions, graphics
 
+try:
+    import RPi.GPIO as GPIO
+except ImportError:
+    GPIO = None
+
 import predict
 import schedule_db
 import td_client
@@ -52,6 +57,16 @@ SCROLL_PERIOD     = 10    # seconds of static (truncated) display before scrolli
 SCROLL_STEPS      = 34    # number of 1-second scroll steps
 SCROLL_SPEED      = 1     # characters advanced per scroll step
 SCROLL_TICK       = 0.25  # seconds per scroll step
+
+DAY_BRIGHTNESS    = 100   # matrix brightness, percent
+NIGHT_BRIGHTNESS  = 15
+DIM_START         = (19, 0)   # fade down to NIGHT_BRIGHTNESS starting at 19:00
+DIM_END           = (7, 0)    # fade back up to DAY_BRIGHTNESS starting at 07:00
+FADE_MINUTES      = 30
+
+BUTTON_PIN        = 25    # setup button (shared with mode_manager: hold 3s = setup mode)
+STATUS_SHOW_SECS  = 20    # how long a short press keeps the status screen up
+DB_STALE_HOURS    = 30    # schedule DB older than this needs attention
 
 EASTER_EGG_INTERVAL  = 7 * 24 * 3600   # once per week
 EASTER_EGG_MSG       = "  love you Beckett  -  Dad  "
@@ -150,6 +165,68 @@ def render(matrix, canvas, font, time_font, trains, scroll_tick: int):
     return matrix.SwapOnVSync(canvas)
 
 
+def target_brightness(now: datetime) -> int:
+    """Matrix brightness (percent) for the time of day: dim at night, with linear fades."""
+    m     = now.hour * 60 + now.minute + now.second / 60
+    start = DIM_START[0] * 60 + DIM_START[1]
+    end   = DIM_END[0] * 60 + DIM_END[1]
+    span  = DAY_BRIGHTNESS - NIGHT_BRIGHTNESS
+
+    if start <= m < start + FADE_MINUTES:                 # evening fade down
+        level = DAY_BRIGHTNESS - span * (m - start) / FADE_MINUTES
+    elif m >= start + FADE_MINUTES or m < end:            # night
+        level = NIGHT_BRIGHTNESS
+    elif m < end + FADE_MINUTES:                          # morning fade up
+        level = NIGHT_BRIGHTNESS + span * (m - end) / FADE_MINUTES
+    else:                                                 # day
+        level = DAY_BRIGHTNESS
+    return round(level)
+
+
+def _fmt_age(secs) -> str:
+    if secs is None:
+        return "never"
+    if secs < 120:
+        return f"{int(secs)}s"
+    if secs < 7200:
+        return f"{int(secs // 60)}m"
+    return f"{int(secs // 3600)}h"
+
+
+def _feed_line(health) -> str:
+    s = health.snapshot()
+    state = health.problem() or "OK"
+    return f"{s['name']:<5} {state:<8} {_fmt_age(s['msg_age'])} d{s['drops_1h']}"
+
+
+def status_lines() -> list[str]:
+    """Rows for the status screen: one per feed, the schedule DB, and a verdict."""
+    td_p, tr_p = td_client.health.problem(), trust_client.health.problem()
+    db_h = schedule_db.db_age_hours()
+    db_bad = db_h is None or db_h > DB_STALE_HOURS
+    db_line = "DB    " + ("MISSING" if db_h is None else f"{'OLD' if db_bad else 'OK'}      {db_h:.0f}h")
+    if td_p:
+        verdict = f"FIX TD: {td_p}"
+    elif tr_p:
+        verdict = f"FIX TRUST: {tr_p}"
+    elif db_bad:
+        verdict = "FIX: SCHEDULE DB"
+    else:
+        verdict = "ALL OK"
+    return [_feed_line(td_client.health), _feed_line(trust_client.health), db_line, verdict]
+
+
+def render_status(matrix, canvas, font, time_font):
+    canvas.Clear()
+    for row, line in enumerate(status_lines()):
+        bad = row == 3 and line != "ALL OK"
+        graphics.DrawText(canvas, font, 2, row * ROW_H + 8,
+                          COLOR_AMBER if (bad or row < 3) else COLOR_DIM_AMBER, line)
+        graphics.DrawLine(canvas, 0, (row + 1) * ROW_H - 1, 127, (row + 1) * ROW_H - 1, COLOR_DIM_AMBER)
+    graphics.DrawText(canvas, time_font, 36, 60, COLOR_AMBER, datetime.now().strftime("%H:%M:%S"))
+    return matrix.SwapOnVSync(canvas)
+
+
 def _easter_egg_due() -> bool:
     """Return True once per EASTER_EGG_INTERVAL; record the timestamp."""
     try:
@@ -210,6 +287,32 @@ def main():
     print("Starting TRUST feed listener...")
     trust_client.start()
 
+    last_board = None
+    brightness = None
+    status_until = 0.0   # monotonic deadline; a short button press extends it
+
+    def _button_watch():
+        """A press under 3s shows the status screen (3s+ is handled by mode_manager)."""
+        if GPIO is None:
+            return
+        GPIO.setwarnings(False)
+        GPIO.setmode(GPIO.BCM)
+        GPIO.setup(BUTTON_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+        pressed_at = None
+        while True:
+            low = GPIO.input(BUTTON_PIN) == GPIO.LOW
+            if low and pressed_at is None:
+                pressed_at = time.monotonic()
+            elif not low and pressed_at is not None:
+                held = time.monotonic() - pressed_at
+                pressed_at = None
+                if 0.05 <= held < 3:
+                    nonlocal status_until
+                    status_until = time.monotonic() + STATUS_SHOW_SECS
+            time.sleep(0.05)
+
+    threading.Thread(target=_button_watch, daemon=True, name="status-button").start()
+
     _base_trains      = []
     _base_trains_lock = threading.Lock()
     last_db_check         = 0
@@ -251,6 +354,15 @@ def main():
             last_easter_egg_check = now
             if _easter_egg_due():
                 canvas = _run_easter_egg(matrix, canvas, time_font)
+
+        b = target_brightness(datetime.now())
+        if b != brightness:
+            matrix.brightness = brightness = b
+
+        if time.monotonic() < status_until:
+            canvas = render_status(matrix, canvas, font, time_font)
+            time.sleep(0.25)
+            continue
 
         with _base_trains_lock:
             trains = list(_base_trains)
@@ -309,11 +421,12 @@ def main():
             except Exception:
                 pass
 
-        # Log to stdout
-        for t in trains[:4]:
-            origin = t.get("origin", "?")
-            print(f"  {t['direction']}  {_fmt_eta(t['eta']):<6}  {origin} > {t['destination']}")
-        print()
+        # Log to stdout only when the board changes (it redraws 4x a second)
+        board = [f"  {t['direction']}  {_fmt_eta(t['eta']):<6}  {t.get('origin', '?')} > {t['destination']}"
+                 for t in trains[:4]]
+        if board != last_board:
+            print("\n".join(board) + "\n")
+            last_board = board
 
         time.sleep(SCROLL_TICK)
 
