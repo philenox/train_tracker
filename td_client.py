@@ -22,6 +22,7 @@ from datetime import datetime, timedelta
 
 import stomp
 
+import datalog
 import feed_status
 from feed_status import FeedHealth
 
@@ -29,6 +30,8 @@ HOST         = "publicdatafeeds.networkrail.co.uk"
 PORT         = 61618
 TOPIC        = "/topic/TD_ALL_SIG_AREA"
 TARGET_AREAS = {"D1", "D2"}
+# Berth step, cancel and interpose: the messages that move or name a train
+BERTH_MSGS   = {"CA_MSG": "CA", "CB_MSG": "CB", "CC_MSG": "CC"}
 
 WESTBOUND_BERTH   = "1757"
 EASTBOUND_BERTH   = "1724"
@@ -62,6 +65,9 @@ _approaching = {
 
 # Most-recent berth for every headcode seen in the TD area
 _positions: dict = {}   # headcode → {"berth": str, "ts": datetime}
+
+# When each train last reached a visible berth: (headcode, direction) → datetime
+_crossed: dict = {}
 
 _callbacks = []  # optional: list of callables to invoke on a visible berth event
 
@@ -136,6 +142,12 @@ def get_all_positions() -> dict:
         }
 
 
+def crossed_at(headcode: str, direction: str) -> datetime | None:
+    """When this headcode last reached the visible berth going this way, or None."""
+    with _lock:
+        return _crossed.get((headcode, direction))
+
+
 def on_event(fn):
     """Register a callback fn(berth, headcode, dt) for visible berth events."""
     _callbacks.append(fn)
@@ -151,6 +163,17 @@ def _decompress(body):
 
 
 health = FeedHealth("TD", stale_after=120)
+
+
+def _log_row(msg_type: str, body: dict) -> dict:
+    return {
+        "td_ts_ms":   body.get("time", ""),
+        "area_id":    body.get("area_id", ""),
+        "msg_type":   msg_type,
+        "from_berth": body.get("from", "").strip(),
+        "to_berth":   body.get("to", "").strip(),
+        "headcode":   body.get("descr", "").strip(),
+    }
 
 
 class _Listener(stomp.ConnectionListener):
@@ -182,10 +205,14 @@ class _Listener(stomp.ConnectionListener):
             return
         if not isinstance(messages, list):
             messages = [messages]
+        rows = []
         for msg in messages:
             for msg_type, body in msg.items():
+                if msg_type in BERTH_MSGS and body.get("area_id", "") in TARGET_AREAS:
+                    rows.append(_log_row(BERTH_MSGS[msg_type], body))
                 if msg_type == "CA_MSG":
                     self._handle(body)
+        datalog.write("td", rows)
 
     def _handle(self, body):
         if body.get("area_id", "") not in TARGET_AREAS:
@@ -229,6 +256,7 @@ class _Listener(stomp.ConnectionListener):
             # Train arrived at visible EB berth
             with _lock:
                 _state[EASTBOUND_BERTH] = {"headcode": headcode, "time": dt}
+                _crossed[(headcode, "EB")] = dt
                 _approaching["EB"] = None
             for fn in _callbacks:
                 try:
@@ -240,6 +268,7 @@ class _Listener(stomp.ConnectionListener):
             # Train arrived at visible WB berth
             with _lock:
                 _state[WESTBOUND_BERTH] = {"headcode": headcode, "time": dt}
+                _crossed[(headcode, "WB")] = dt
                 _approaching["WB"] = None
             for fn in _callbacks:
                 try:

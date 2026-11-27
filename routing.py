@@ -16,6 +16,7 @@ from datetime import datetime
 ROUTING_TABLE_PATH   = "routing_table.json"
 OFF_PATH_MIN_SAMPLES = 5   # min observations to confidently call a berth off-path
 MIN_CLASS_SAMPLES    = 3   # min per-class observations before using class-specific stats
+MAIN_CHAIN_SHARE     = 0.5  # share of the busiest berth's samples needed to set the ETA floor
 
 _table: dict      = {}
 _loaded_at: datetime | None = None
@@ -108,19 +109,25 @@ def is_off_path(berth: str) -> bool:
 
 def max_eta_secs(direction: str) -> float | None:
     """
-    Return the largest eta_mean across all known berths for this direction.
+    Return the eta_mean of the furthest-out berth on the main chain for this
+    direction.
 
-    This is the ETA from the furthest-out berth in the chain to the visible berth.
     Used as a floor when a train has no TD position: if it hasn't been seen anywhere
     in the area it must still be at least this far away.
+
+    A berth is on the main chain if it has at least MAIN_CHAIN_SHARE of the
+    observations of the best-sampled berth.  Rarely used berths are ignored: a
+    couple of trains that dwelt or reversed can give a mean of 40+ minutes.
     """
     _load()
-    values = [
-        v["eta_mean"]
-        for k, v in _table.items()
+    entries = [
+        v for k, v in _table.items()
         if k.endswith(f"__{direction}") and v.get("eta_mean") is not None
     ]
-    return max(values) if values else None
+    if not entries:
+        return None
+    threshold = MAIN_CHAIN_SHARE * max(v["n_trains"] for v in entries)
+    return max(v["eta_mean"] for v in entries if v["n_trains"] >= threshold)
 
 
 def loaded() -> bool:

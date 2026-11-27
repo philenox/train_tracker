@@ -50,9 +50,11 @@ def load_crossings(data_dir: str) -> list[dict]:
     """Return one dict per visible-berth crossing from all TD CSV files."""
     crossings = []
     for path in sorted(Path(data_dir).glob("td_*.csv")):
-        date_str = path.stem.replace("td_", "")
+        date_str = path.stem[3:13]
         with open(path) as fh:
             for row in csv.DictReader(fh):
+                if (row.get("msg_type") or "CA") != "CA":
+                    continue   # live logs also hold cancel / interpose messages
                 berth = row.get("to_berth", "")
                 hc    = row.get("headcode", "").strip()
                 if berth in (VISIBLE_WB, VISIBLE_EB) and hc:

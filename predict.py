@@ -23,6 +23,9 @@ import trust_client
 WB_OFFSET_SECS =  70
 EB_OFFSET_SECS = 210   # subtracted from Reading arrival
 
+# A visible-berth crossing this close to a service's expected time was that service
+SAME_SERVICE_SECS = 3600
+
 # Any schedule that contains one of these is on the main line west of Reading
 WEST_TIPLOCS = {"GORASTR", "TILHRST", "RDNGMLW", "PANGBRN", "TILHEJN"}
 
@@ -115,29 +118,15 @@ def _classify_train(headcode: str, locs: list) -> str:
     return "passenger_local" if stops_after > 3 else "passenger_express"
 
 
-def get_upcoming(n: int = 6, lookahead_mins: int = 120) -> list[dict]:
+def _active_schedules(conn, day: date) -> list:
     """
-    Return up to n upcoming trains sorted by berth ETA.
-
-    Each entry is a dict with:
-      direction       'WB' or 'EB'
-      headcode        e.g. '1G33'
-      eta             datetime of predicted berth pass
-      destination     human-readable station name
-      sched_reading   scheduled Reading time string (HHMM)
-      atoc_code       operator
-      uid             CIF train UID
+    The schedules running on a day, applying STP priority (N > O > P): for each
+    UID only the highest-priority non-cancelled schedule is used, and a C record
+    for a UID on this date cancels the entire service.
     """
-    conn    = schedule_db.db_connect()
-    now     = datetime.now()
-    today   = now.date()
-    day_idx = today.weekday()          # 0=Mon … 6=Sun
-    cutoff  = now + timedelta(minutes=lookahead_mins)
-
-    # Fetch active schedules for today, applying STP priority (N > O > P).
-    # For each UID, only the highest-priority non-cancelled schedule is used.
-    # A C record for a UID on this date cancels the entire service.
-    schedules = conn.execute(
+    d       = day.isoformat()
+    day_idx = day.weekday() + 1        # position in days_runs: 1=Mon … 7=Sun
+    return conn.execute(
         """
         SELECT s.* FROM schedules s
         WHERE s.start_date <= ?
@@ -161,10 +150,46 @@ def get_upcoming(n: int = 6, lookahead_mins: int = 120) -> list[dict]:
                 AND sc.end_date     >= ?
           )
         """,
-        (today.isoformat(), today.isoformat(), day_idx + 1,
-         today.isoformat(), today.isoformat(), day_idx + 1,
-         today.isoformat(), today.isoformat()),
+        (d, d, day_idx, d, d, day_idx, d, d),
     ).fetchall()
+
+
+TIMETABLE_FIELDS = ["uid", "stp_indicator", "headcode", "atoc_code", "power_type",
+                    "timing_load", "speed", "seq", "tiploc", "location_type",
+                    "arrival", "departure", "pass_time", "platform", "line"]
+
+
+def timetable(day: date) -> list[list]:
+    """Every location of every schedule running on a day, as TIMETABLE_FIELDS rows."""
+    conn = schedule_db.db_connect()
+    rows = []
+    for s in _active_schedules(conn, day):
+        for loc in _get_locations(conn, s["uid"], s["stp_indicator"], s["start_date"]):
+            rows.append([s[f] for f in TIMETABLE_FIELDS[:7]]
+                        + [loc[f] for f in TIMETABLE_FIELDS[7:]])
+    conn.close()
+    return rows
+
+
+def get_upcoming(n: int = 6, lookahead_mins: int = 120) -> list[dict]:
+    """
+    Return up to n upcoming trains sorted by berth ETA.
+
+    Each entry is a dict with:
+      direction       'WB' or 'EB'
+      headcode        e.g. '1G33'
+      eta             datetime of predicted berth pass
+      destination     human-readable station name
+      sched_reading   scheduled Reading time string (HHMM)
+      atoc_code       operator
+      uid             CIF train UID
+    """
+    conn    = schedule_db.db_connect()
+    now     = datetime.now()
+    today   = now.date()
+    cutoff  = now + timedelta(minutes=lookahead_mins)
+
+    schedules = _active_schedules(conn, today)
 
     results = []
 
@@ -200,6 +225,8 @@ def get_upcoming(n: int = 6, lookahead_mins: int = 120) -> list[dict]:
             continue
 
         headcode_str = s["headcode"] or "????"
+        timetable_eta = sched_dt + offset   # before any delay or floor
+        floored       = False
         delay_secs   = trust_client.get_delay(headcode_str)
         source       = "SCHED"
         train_class  = _classify_train(headcode_str, locs)
@@ -217,6 +244,13 @@ def get_upcoming(n: int = 6, lookahead_mins: int = 120) -> list[dict]:
                     source = "TD"
 
         if source != "TD":
+            # Already gone past: don't list it again as still to come.  The time
+            # window stops an earlier service with the same headcode matching.
+            crossed = td_client.crossed_at(headcode_str, direction)
+            expected = timetable_eta + timedelta(seconds=delay_secs or 0)
+            if crossed and abs((crossed - expected).total_seconds()) < SAME_SERVICE_SECS:
+                continue
+
             if delay_secs is not None:
                 sched_dt += timedelta(seconds=delay_secs)
                 source    = "TRUST"
@@ -239,12 +273,14 @@ def get_upcoming(n: int = 6, lookahead_mins: int = 120) -> list[dict]:
             if chain_floor is not None:
                 floor_eta = now + timedelta(seconds=chain_floor)
                 if eta < floor_eta:
-                    eta = floor_eta
+                    eta     = floor_eta
+                    floored = True
 
         # Handle overnight: if ETA is more than 12h in the past, it's tomorrow's service
         if (now - eta).total_seconds() > 12 * 3600:
             eta        += timedelta(days=1)
             sched_dt   += timedelta(days=1)
+            timetable_eta += timedelta(days=1)
 
         # Only include trains within our window
         if eta < now - timedelta(minutes=5) or eta > cutoff:
@@ -267,6 +303,13 @@ def get_upcoming(n: int = 6, lookahead_mins: int = 120) -> list[dict]:
             "delay_secs":   delay_secs,
             "source":       source,
             "train_class":  train_class,
+            # Not displayed: records how the ETA was arrived at, for the logs
+            "sched_eta":        timetable_eta,
+            "floored":          floored,
+            "basis_berth":      pos["berth"] if source == "TD" else None,
+            "basis_ts":         pos["ts"] if source == "TD" else None,
+            "last_berth":       pos["berth"] if pos else None,
+            "last_berth_ts":    pos["ts"] if pos else None,
         })
 
     conn.close()

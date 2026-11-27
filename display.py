@@ -30,7 +30,7 @@ import signal
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime
 
 from dotenv import load_dotenv
 from rgbmatrix import RGBMatrix, RGBMatrixOptions, graphics
@@ -40,7 +40,9 @@ try:
 except ImportError:
     GPIO = None
 
+import datalog
 import predict
+import routing
 import schedule_db
 import td_client
 import trust_client
@@ -67,6 +69,12 @@ FADE_MINUTES      = 30
 BUTTON_PIN        = 25    # setup button (shared with mode_manager: hold 3s = setup mode)
 STATUS_SHOW_SECS  = 20    # how long a short press keeps the status screen up
 DB_STALE_HOURS    = 30    # schedule DB older than this needs attention
+
+HERE              = os.path.dirname(os.path.abspath(__file__))
+LOG_DIR           = os.path.join(HERE, "data", "live")  # see datalog.py
+LOG_PREDICTIONS   = 20    # trains recorded per refresh (4 are displayed)
+STATUS_LOG_SECS   = 60
+CODE_FILES        = ("display.py", "predict.py", "routing.py", "td_client.py", "trust_client.py")
 
 EASTER_EGG_INTERVAL  = 7 * 24 * 3600   # once per week
 EASTER_EGG_MSG       = "  love you Beckett  -  Dad  "
@@ -227,6 +235,41 @@ def render_status(matrix, canvas, font, time_font):
     return matrix.SwapOnVSync(canvas)
 
 
+def _log_status_forever():
+    """Record feed health every minute, so outages can be excluded from scoring."""
+    code = datalog.file_version(*(os.path.join(HERE, f) for f in CODE_FILES))
+    while True:
+        table = datalog.file_version(routing.ROUTING_TABLE_PATH)
+        rows = []
+        for health in (td_client.health, trust_client.health):
+            s = health.snapshot()
+            rows.append({
+                "feed":            s["name"],
+                "connected":       int(s["connected"]),
+                "problem":         health.problem() or "",
+                "msg_age_s":       "" if s["msg_age"] is None else round(s["msg_age"], 1),
+                "msg_count":       s["msg_count"],
+                "drops_1h":        s["drops_1h"],
+                "code_version":    code,
+                "routing_version": table,
+            })
+        datalog.write("status", rows)
+        time.sleep(STATUS_LOG_SECS)
+
+
+def _log_timetable(watched: set):
+    """Save today's timetable and note its headcodes as ones worth logging."""
+    try:
+        today = date.today()
+        rows  = predict.timetable(today)
+        col   = predict.TIMETABLE_FIELDS.index("headcode")
+        watched.update(r[col] for r in rows if r[col])
+        datalog.write_schedule(today, predict.TIMETABLE_FIELDS, lambda: rows,
+                               os.path.getmtime(schedule_db.DB_PATH))
+    except Exception as e:
+        print(f"[datalog] timetable: {e}")
+
+
 def _easter_egg_due() -> bool:
     """Return True once per EASTER_EGG_INTERVAL; record the timestamp."""
     try:
@@ -276,6 +319,12 @@ def main():
 
     schedule_db.refresh_if_stale()
 
+    datalog.enable(LOG_DIR)
+    watched_headcodes: set = set()
+    _log_timetable(watched_headcodes)
+    trust_client.log_filter = (lambda hc: hc in watched_headcodes
+                               or td_client.get_position(hc) is not None)
+
     matrix    = make_matrix()
     canvas    = matrix.CreateFrameCanvas()
     font      = load_font("5x7.bdf")
@@ -286,6 +335,8 @@ def main():
 
     print("Starting TRUST feed listener...")
     trust_client.start()
+
+    threading.Thread(target=_log_status_forever, daemon=True, name="status-log").start()
 
     last_board = None
     brightness = None
@@ -321,14 +372,18 @@ def main():
     def _bg_db_refresh():
         with contextlib.redirect_stdout(io.StringIO()):
             schedule_db.refresh_if_stale()
+        _log_timetable(watched_headcodes)
+
+    prediction_log = datalog.PredictionLog()
 
     def _predict_worker():
         nonlocal _base_trains
         while True:
             try:
-                result = predict.get_upcoming(n=4)
+                result = predict.get_upcoming(n=LOG_PREDICTIONS)
                 with _base_trains_lock:
-                    _base_trains = result
+                    _base_trains = result[:4]
+                prediction_log.update(result)
             except Exception as e:
                 print(f"[predict] Error: {e}")
             time.sleep(REFRESH_SECS)

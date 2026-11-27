@@ -45,7 +45,10 @@ def load_td(data_dir: str) -> pd.DataFrame:
     paths = sorted(Path(data_dir).glob("td_*.csv"))
     if not paths:
         raise FileNotFoundError(f"No td_*.csv files found in {data_dir}")
-    df = pd.concat([pd.read_csv(p) for p in paths], ignore_index=True)
+    df = pd.concat([pd.read_csv(p, dtype={"from_berth": str, "to_berth": str})
+                    for p in paths], ignore_index=True)
+    if "msg_type" in df:   # live logs also hold cancel / interpose messages
+        df = df[df["msg_type"].fillna("CA") == "CA"]
     df["ts"] = pd.to_datetime(df["timestamp"])
     df = df.sort_values("ts").reset_index(drop=True)
     print(f"Loaded {len(df):,} TD rows from {len(paths)} file(s)  "

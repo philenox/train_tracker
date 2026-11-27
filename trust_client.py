@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 
 import stomp
 
+import datalog
 import feed_status
 from feed_status import FeedHealth
 
@@ -29,6 +30,16 @@ _lock = threading.Lock()
 
 # train_id (10-char TRUST ID) → headcode (4-char signalling ID)
 _activations: dict = {}
+
+# train_id → CIF train UID, kept only so the log can join to the timetable
+_uids: dict = {}
+
+# Set to fn(headcode) -> bool to choose which trains' messages are logged
+log_filter = None
+
+# Activation, cancellation, movement, reinstatement, and changes of origin,
+# identity and location
+LOGGED_TYPES = {"0001", "0002", "0003", "0005", "0006", "0007", "0008"}
 
 # headcode → {"delay_secs": int, "stanox": str, "updated_at": datetime}
 _delays: dict = {}
@@ -92,6 +103,32 @@ def delay_count() -> int:
         return sum(1 for r in _delays.values() if r["updated_at"] > cutoff)
 
 
+def _log_row(msg_type: str, body: dict) -> dict | None:
+    """The log row for a message, or None if it isn't about a train we watch."""
+    def field(key):
+        return str(body.get(key) or "").strip()
+
+    train_id = field("train_id")
+    ids      = [i for i in (train_id, field("revised_train_id")) if i]
+    codes    = [_activations.get(i) or i[2:6] for i in ids]
+    if log_filter is None or not any(log_filter(c) for c in codes):
+        return None
+    return {
+        "msg_type":         msg_type,
+        "train_id":         train_id,
+        "headcode":         codes[0] if train_id else "",
+        "train_uid":        _uids.get(train_id, ""),
+        "stanox":           field("loc_stanox"),
+        "event_type":       field("event_type"),
+        "actual_ts_ms":     field("actual_timestamp"),
+        "planned_ts_ms":    field("planned_timestamp"),
+        "variation_mins":   field("timetable_variation"),
+        "variation_status": field("variation_status"),
+        # Movements are fully covered above; keep everything for the rarer types
+        "body":             "" if msg_type == "0003" else json.dumps(body, separators=(",", ":")),
+    }
+
+
 def _decompress(body):
     if isinstance(body, bytes):
         try:
@@ -131,6 +168,7 @@ class _Listener(stomp.ConnectionListener):
             return
         if not isinstance(messages, list):
             messages = [messages]
+        rows = []
         for msg in messages:
             header   = msg.get("header", {})
             body     = msg.get("body", {})
@@ -139,6 +177,11 @@ class _Listener(stomp.ConnectionListener):
                 self._handle_activation(body)
             elif msg_type == "0003":
                 self._handle_movement(body)
+            if datalog.enabled() and msg_type in LOGGED_TYPES:
+                row = _log_row(msg_type, body)
+                if row:
+                    rows.append(row)
+        datalog.write("trust", rows)
 
     def _handle_activation(self, body):
         train_id = body.get("train_id", "").strip()
@@ -149,10 +192,12 @@ class _Listener(stomp.ConnectionListener):
             return
         with _lock:
             _activations[train_id] = headcode
+            _uids[train_id] = str(body.get("train_uid") or "").strip()
             # Bound memory — prune when we exceed 50k entries
             if len(_activations) > 50_000:
                 for k in list(_activations)[:10_000]:
                     del _activations[k]
+                    _uids.pop(k, None)
 
     def _handle_movement(self, body):
         train_id  = body.get("train_id", "").strip()

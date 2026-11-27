@@ -30,9 +30,9 @@ Predictions use a 3-tier hierarchy — the highest-confidence source available w
 | **TRUST** | Train not yet in TD area, but has a reported delay | Schedule time ± TRUST delay |
 | **SCHED** | No real-time data available | Raw CIF schedule time |
 
-For TD and TRUST/SCHED predictions, an **ETA floor** is applied: if a train hasn't been seen anywhere in the Reading TD area, its ETA can't be sooner than the furthest-out berth in the routing table (~12 min westbound, ~7 min eastbound). This prevents optimistic schedule ETAs from showing trains as imminent before they've entered the area.
+For TD and TRUST/SCHED predictions, an **ETA floor** is applied: if a train hasn't been seen anywhere in the Reading TD area, its ETA can't be sooner than the furthest-out berth in the routing table (~10 min westbound, ~7 min eastbound), taken from the berths on the main chain: those with at least half as many observations as the busiest one. This prevents optimistic schedule ETAs from showing trains as imminent before they've entered the area.
 
-Trains with no TD position, no TRUST data, and a schedule ETA already past the floor are dropped from the display entirely.
+Trains with no TD position, no TRUST data, and a schedule ETA already past the floor are dropped from the display entirely. So are trains that TD has already seen cross the visible berth.
 
 ### Routing table
 
@@ -80,6 +80,7 @@ Long journey strings scroll after a static period. ETA is shown as `HH:MM` when 
 | `schedule_db.py` | CIF schedule database — downloads, imports, and queries |
 | `routing.py` | Loads and queries `routing_table.json` |
 | `analyse_routes.py` | Analyses collected TD data to build the routing table |
+| `datalog.py` | Daily logs from the display, for tuning predictions against the camera |
 | `collect.py` | Long-running logger — writes TD and TRUST data to daily CSV files |
 | `mode_manager.py` | Boot manager — starts display or setup mode, monitors setup button |
 | `portal/app.py` | Flask setup portal — WiFi config and credential management |
@@ -163,6 +164,22 @@ caffeinate -i venv/bin/python -u collect.py
 ```
 
 Data is written to `data/td_YYYY-MM-DD.csv` and `data/trust_YYYY-MM-DD.csv`, rotating at midnight. Run for at least a few peak-hour periods before regenerating the routing table.
+
+## Prediction logs
+
+While `display.py` runs it writes daily files to `data/live/`, for comparison with the camera logger's record of trains actually passing (`camera/`). Times in `*_ms` columns are Unix milliseconds on both machines.
+
+| File | Contents | Approx. size per day |
+|------|----------|----------------------|
+| `td_*.csv` | Every berth step, cancel and interpose in D1/D2 | 2 MB |
+| `trust_*.csv` | TRUST messages for headcodes in the local timetable or seen in D1/D2 | 15 MB |
+| `predictions_*.csv` | Each change to the top 20 predictions, with what the ETA was based on | 3 MB |
+| `status_*.csv` | Feed health every minute, with code and routing table versions | under 1 MB |
+| `schedule_*.csv.gz` | The day's timetable | under 1 MB |
+
+Nothing deletes these files. The berth messages can be passed straight to `analyse_routes.py --data data/live`.
+
+TRUST's own `actual_ts_ms` and `planned_ts_ms` are stored as received, and run an hour ahead during British Summer Time.
 
 ## Auto-boot (systemd)
 
