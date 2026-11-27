@@ -26,6 +26,10 @@ EB_OFFSET_SECS = 210   # subtracted from Reading arrival
 # A visible-berth crossing this close to a service's expected time was that service
 SAME_SERVICE_SECS = 3600
 
+# Without a live TD position, a service this far past its expected time (timetable
+# plus any delay) is assumed to have gone, or not to be coming
+STALE_SECS = 15 * 60
+
 # Any schedule that contains one of these is on the main line west of Reading
 WEST_TIPLOCS = {"GORASTR", "TILHRST", "RDNGMLW", "PANGBRN", "TILHEJN"}
 
@@ -224,6 +228,11 @@ def get_upcoming(n: int = 6, lookahead_mins: int = 120) -> list[dict]:
         if not sched_dt:
             continue
 
+        # A time more than 12h past belongs to tomorrow's service.  Settle this
+        # before the checks below compare it with the clock.
+        if (now - sched_dt).total_seconds() > 12 * 3600:
+            sched_dt += timedelta(days=1)
+
         headcode_str = s["headcode"] or "????"
         timetable_eta = sched_dt + offset   # before any delay or floor
         floored       = False
@@ -251,6 +260,11 @@ def get_upcoming(n: int = 6, lookahead_mins: int = 120) -> list[dict]:
             if crossed and abs((crossed - expected).total_seconds()) < SAME_SERVICE_SECS:
                 continue
 
+            # A TRUST delay record or an old berth position mustn't keep it listed
+            # for hours.
+            if (now - expected).total_seconds() > STALE_SECS:
+                continue
+
             if delay_secs is not None:
                 sched_dt += timedelta(seconds=delay_secs)
                 source    = "TRUST"
@@ -275,12 +289,6 @@ def get_upcoming(n: int = 6, lookahead_mins: int = 120) -> list[dict]:
                 if eta < floor_eta:
                     eta     = floor_eta
                     floored = True
-
-        # Handle overnight: if ETA is more than 12h in the past, it's tomorrow's service
-        if (now - eta).total_seconds() > 12 * 3600:
-            eta        += timedelta(days=1)
-            sched_dt   += timedelta(days=1)
-            timetable_eta += timedelta(days=1)
 
         # Only include trains within our window
         if eta < now - timedelta(minutes=5) or eta > cutoff:

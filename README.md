@@ -32,7 +32,7 @@ Predictions use a 3-tier hierarchy — the highest-confidence source available w
 
 For TD and TRUST/SCHED predictions, an **ETA floor** is applied: if a train hasn't been seen anywhere in the Reading TD area, its ETA can't be sooner than the furthest-out berth in the routing table (~10 min westbound, ~7 min eastbound), taken from the berths on the main chain: those with at least half as many observations as the busiest one. This prevents optimistic schedule ETAs from showing trains as imminent before they've entered the area.
 
-Trains with no TD position, no TRUST data, and a schedule ETA already past the floor are dropped from the display entirely. So are trains that TD has already seen cross the visible berth.
+Trains with no TD position, no TRUST data, and a schedule ETA already past the floor are dropped from the display entirely. So are trains that TD has already seen cross the visible berth, and any train without a live TD position that is more than 15 minutes past its timetable time plus TRUST delay.
 
 ### Routing table
 
